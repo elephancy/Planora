@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+
+jobs:
+  checks:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install Qt runtime libraries (Linux)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libegl1 \
+            libgl1 \
+            libopengl0 \
+            libxkbcommon-x11-0 \
+            libxcb-cursor0
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+
+      - name: Audit installed Python dependencies
+        run: python -m pip_audit --local
+
+      - name: Run CI checks
+        run: ./scripts/run_ci_checks.sh
+
+      - name: Preserve planora-critical coverage
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-planora-critical
+          path: cover/critical-coverage.xml
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload planora-critical coverage to Codecov
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.CODECOV_UPLOAD_ENABLED == 'true'
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          use_oidc: false
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: ./cover/critical-coverage.xml
+          disable_search: true
+          fail_ci_if_error: true
+          version: v11.3.1
+          cleanup: true
+
+      - name: Verify Qt-free production API runtime
+        run: |
+          docker build -f deploy/Dockerfile -t planora-api-ci .
+          docker run --rm --network none --read-only \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m \
+            --memory 1g --pids-limit 128 --cpus 2 \
+            --mount "type=bind,source=$PWD/tests/check_api_runtime.py,target=/verify/check_api_runtime.py,readonly" \
+            --entrypoint python planora-api-ci /verify/check_api_runtime.py
+
+      - name: Check React web client
+        working-directory: web
+        run: |
+          npm ci
+          npm audit --audit-level=low
+          npm run lint
+          npm run build
+
+      - name: Verify production web routing and initial metadata
+        run: |
+          set -euo pipefail
+          docker build -f deploy/web.Dockerfile -t planora-web-ci .
+          trap 'docker rm -f planora-web-ci >/dev/null 2>&1 || true' EXIT
+          docker run -d --name planora-web-ci -p 127.0.0.1:18081:80 planora-web-ci
+          ready=false
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18081/ >/dev/null; then ready=true; break; fi
+            sleep 1
+          done
+          if [ "$ready" != true ]; then docker logs planora-web-ci; exit 1; fi
+          python tests/check_web_metadata.py 18081
